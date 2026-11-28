@@ -23,14 +23,48 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug
+      - name: Build Release APK
+        run: ./gradlew assembleRelease
+
+      - name: Restore Release Keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.FDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::FDROID_KEYSTORE_BASE64 secret not found, cannot sign the APK."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > release.p12
+          chmod 600 release.p12
+
+      - name: Sign APK with Stable Release Key
+        env:
+          KEYSTORE_PASS: ${{ secrets.FDROID_KEYSTORE_PASS }}
+          KEY_PASS: ${{ secrets.FDROID_KEY_PASS }}
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+          SRC=app/build/outputs/apk/release/app-release.apk
+          RAW=app/build/outputs/apk/release/app-release-unsigned-copy.apk
+          OUT=app/build/outputs/apk/release/pulsar-phone-signed.apk
+
+          cp "$SRC" "$RAW"
+          # Drop any existing signature blocks (the release build type uses the debug config)
+          zip -q -d "$RAW" 'META-INF/*.SF' 'META-INF/*.RSA' 'META-INF/*.DSA' 'META-INF/*.EC' || true
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW" "$OUT"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.p12 --ks-key-alias inled \
+            --ks-pass "pass:$KEYSTORE_PASS" --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            "$OUT"
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: pulsar-phone-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/pulsar-phone-signed.apk
 
       - name: Deploy to F-Droid Repository
         if: github.ref == 'refs/heads/main'
@@ -39,16 +73,16 @@ jobs:
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          
+
           # Clone InledGroup/fdroid-repo
           git clone https://x-access-token:${FDROID_TOKEN}@github.com/InledGroup/fdroid-repo.git fdroid-target || {
             echo "Failed to clone fdroid-repo with token, check secrets.FDROID_DEPLOY_TOKEN"
             exit 0
           }
-          
+
           mkdir -p fdroid-target/repo
-          cp app/build/outputs/apk/debug/app-debug.apk fdroid-target/repo/pulsar-phone.apk
-          
+          cp app/build/outputs/apk/release/pulsar-phone-signed.apk fdroid-target/repo/pulsar-phone.apk
+
           # Sync metadata icons if present
           if [ -d fastlane/metadata/android ]; then
             mkdir -p fdroid-target/metadata/es.inled.pulsarphone/en-US/images
@@ -58,7 +92,7 @@ jobs:
               cp fastlane/metadata/android/en-US/images/icon.png fdroid-target/metadata/es.inled.pulsarphone/en-US/images/icon.png
             fi
           fi
-          
+
           cd fdroid-target
           git add repo/pulsar-phone.apk metadata/es.inled.pulsarphone
           if git diff --staged --quiet; then
@@ -67,3 +101,7 @@ jobs:
             git commit -m "build(fdroid): update pulsar-phone apk from CI"
             git push origin main
           fi
+
+      - name: Clean Up Keystore
+        if: always()
+        run: rm -f release.p12
