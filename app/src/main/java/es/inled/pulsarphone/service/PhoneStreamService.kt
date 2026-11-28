@@ -17,6 +17,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.Image
@@ -43,6 +44,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -57,6 +59,7 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.Collections
 import java.util.UUID
+import kotlin.math.abs
 
 class PhoneStreamService : Service() {
 
@@ -74,12 +77,40 @@ class PhoneStreamService : Service() {
     private val clientStreams = Collections.synchronizedList(ArrayList<BufferedOutputStream>())
     private val audioClientStreams = Collections.synchronizedList(ArrayList<BufferedOutputStream>())
     private var audioRecord: AudioRecord? = null
+    private val audioManager: AudioManager by lazy {
+        getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+    // While casting, the phone must be silent but the captured PCM (taken from
+    // REMOTE_SUBMIX) must keep flowing. Changing the stream volume to zero does
+    // exactly that; save the user's values so they can be restored on stop.
+    private val streamsMutedForCast = intArrayOf(
+        AudioManager.STREAM_MUSIC,
+        AudioManager.STREAM_NOTIFICATION
+    )
+    private val originalStreamVolumes = mutableMapOf<Int, Int>()
     private var displayListener: DisplayManager.DisplayListener? = null
     @Volatile private var latestJpegBytes: ByteArray? = null
 
+    // Real device size (used for touch coordinates) and captured frame size (used by the viewer).
+    // They are kept separate: the frame is scaled down and changes orientation on rotation.
     private var screenWidth = 720
     private var screenHeight = 1600
     private var screenDensity = 320
+    @Volatile private var frameWidth = 720
+    @Volatile private var frameHeight = 1600
+    @Volatile private var isLandscape = false
+    @Volatile private var stopping = false
+    @Volatile private var lastRotationCheck = 0L
+
+    // Bridge notifications must outlive the streaming scope: stopStreaming() cancels
+    // serviceScope, so the "unregister/stop" request has to run on its own scope.
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private data class CaptureSize(
+        val frameW: Int, val frameH: Int,
+        val realW: Int, val realH: Int,
+        val density: Int, val landscape: Boolean
+    )
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -159,26 +190,47 @@ class PhoneStreamService : Service() {
         }
     }
 
+    private fun calculateCaptureSize(metrics: DisplayMetrics): CaptureSize {
+        val realW = metrics.widthPixels.coerceAtLeast(1)
+        val realH = metrics.heightPixels.coerceAtLeast(1)
+        val landscape = realW > realH
+        // Keep portrait frames light and use the extra bandwidth for landscape.
+        val frameW = if (landscape) 1280 else 720
+        val scale = frameW.toFloat() / realW.toFloat()
+        val frameH = ((realH * scale).toInt() / 2) * 2
+        return CaptureSize(frameW, frameH.coerceAtLeast(2), realW, realH, metrics.densityDpi, landscape)
+    }
+
+    private fun attachImageReader(reader: ImageReader, handler: Handler) {
+        reader.setOnImageAvailableListener({ r ->
+            val image = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+            try {
+                processFrame(image)
+            } catch (e: Exception) {
+                // Ignore transient frame errors
+            } finally {
+                image.close()
+            }
+        }, handler)
+    }
+
     private fun startCaptureAndServer(resultCode: Int, data: Intent) {
         try {
             isRunning = true
+            stopping = false
             activeInstance = this
 
-            // Calculate screen size & scale to ~720p width for high speed streaming
             val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val metrics = DisplayMetrics()
             windowManager.defaultDisplay.getRealMetrics(metrics)
 
-            val realW = metrics.widthPixels
-            val realH = metrics.heightPixels
-            val targetW = 720
-            val scale = targetW.toFloat() / realW.toFloat()
-            val targetH = (realH * scale).toInt()
-            val evenH = (targetH / 2) * 2
-
-            screenWidth = realW
-            screenHeight = realH
-            screenDensity = metrics.densityDpi
+            val size = calculateCaptureSize(metrics)
+            screenWidth = size.realW
+            screenHeight = size.realH
+            screenDensity = size.density
+            frameWidth = size.frameW
+            frameHeight = size.frameH
+            isLandscape = size.landscape
 
             val projectionManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val proj = projectionManager.getMediaProjection(resultCode, data)
@@ -206,30 +258,30 @@ class PhoneStreamService : Service() {
                 }
             }, handler)
 
-            imageReader = ImageReader.newInstance(targetW, evenH, PixelFormat.RGBA_8888, 2)
+            val reader = ImageReader.newInstance(size.frameW, size.frameH, PixelFormat.RGBA_8888, 2)
+            attachImageReader(reader, handler)
+            imageReader = reader
+
             virtualDisplay = proj.createVirtualDisplay(
                 "PulsarPhoneDisplay",
-                targetW,
-                evenH,
-                metrics.densityDpi,
+                size.frameW,
+                size.frameH,
+                size.density,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                imageReader?.surface,
+                reader.surface,
                 null,
                 handler
             )
 
-            imageReader?.setOnImageAvailableListener({ reader ->
-                val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                try {
-                    processFrame(image, targetW, evenH)
-                } catch (e: Exception) {
-                    // Ignore transient frame errors
-                } finally {
-                    image.close()
-                }
-            }, handler)
-
             startAudioCapture()
+            mutePhoneAudioForCast()
+            // Keep it muted even if the user changes the volume while casting.
+            serviceScope.launch {
+                while (isRunning && !stopping) {
+                    delay(2000)
+                    if (isRunning && !stopping) mutePhoneAudioForCast()
+                }
+            }
             setupDisplayListener()
             startHttpServer()
             registerWithPcBridge()
@@ -243,11 +295,27 @@ class PhoneStreamService : Service() {
         }
     }
 
-    private fun processFrame(image: Image, width: Int, height: Int) {
+    private fun processFrame(image: Image) {
         val plane = image.planes.getOrNull(0) ?: return
         val buffer: ByteBuffer = plane.buffer
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
+
+        // Always use the dimensions of the delivered frame: after a rotation the
+        // ImageReader/VirtualDisplay are recreated with new dimensions, and using
+        // stale values here made every frame fail the size check (black viewer).
+        val width = image.width
+        val height = image.height
+
+        // Some devices do not deliver a DisplayListener callback on rotation.
+        // Detect the aspect change in the frames themselves as a fallback.
+        val now = System.currentTimeMillis()
+        if ((width > height) != isLandscape || abs(width - frameWidth) > 8) {
+            if (now - lastRotationCheck > 1000L) {
+                lastRotationCheck = now
+                Handler(Looper.getMainLooper()).post { onOrientationChanged() }
+            }
+        }
 
         val strideWidth = rowStride / pixelStride
         val requiredBytes = strideWidth * height * 4
@@ -273,6 +341,8 @@ class PhoneStreamService : Service() {
         finalBitmap.compress(Bitmap.CompressFormat.JPEG, 75, bos)
         val jpegBytes = bos.toByteArray()
         latestJpegBytes = jpegBytes
+        frameWidth = width
+        frameHeight = height
 
         if (strideWidth != width) {
             bitmap.recycle()
@@ -299,6 +369,30 @@ class PhoneStreamService : Service() {
         }
     }
 
+    private fun mutePhoneAudioForCast() {
+        try {
+            for (stream in streamsMutedForCast) {
+                if (!originalStreamVolumes.containsKey(stream)) {
+                    originalStreamVolumes[stream] = audioManager.getStreamVolume(stream)
+                }
+                audioManager.setStreamVolume(stream, 0, 0)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not mute phone audio: ${e.message}")
+        }
+    }
+
+    private fun restorePhoneAudioAfterCast() {
+        for ((stream, volume) in originalStreamVolumes) {
+            try {
+                audioManager.setStreamVolume(stream, volume, 0)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not restore phone audio: ${e.message}")
+            }
+        }
+        originalStreamVolumes.clear()
+    }
+
     private fun startAudioCapture() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && mediaProjection != null) {
             try {
@@ -306,6 +400,8 @@ class PhoneStreamService : Service() {
                     .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                     .addMatchingUsage(AudioAttributes.USAGE_GAME)
                     .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                    .addMatchingUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .addMatchingUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
                     .build()
 
                 val sampleRate = 44100
@@ -318,18 +414,30 @@ class PhoneStreamService : Service() {
                 val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_STEREO, AudioFormat.ENCODING_PCM_16BIT)
                 val bufferSize = minBuf.coerceAtLeast(8192)
 
-                audioRecord = AudioRecord.Builder()
+                val recorder = AudioRecord.Builder()
                     .setAudioPlaybackCaptureConfig(config)
                     .setAudioFormat(format)
                     .setBufferSizeInBytes(bufferSize)
                     .build()
 
-                audioRecord?.startRecording()
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    recorder.release()
+                    Log.w(TAG, "AudioPlaybackCapture failed to initialize")
+                    return
+                }
+
+                recorder.startRecording()
+                if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    recorder.release()
+                    Log.w(TAG, "AudioPlaybackCapture did not enter RECORDING state")
+                    return
+                }
+                audioRecord = recorder
 
                 serviceScope.launch(Dispatchers.IO) {
                     val pcmBuffer = ByteArray(4096)
-                    while (isRunning && audioRecord?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        val read = audioRecord?.read(pcmBuffer, 0, pcmBuffer.size) ?: 0
+                    while (isRunning && recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        val read = recorder.read(pcmBuffer, 0, pcmBuffer.size)
                         if (read > 0) {
                             synchronized(audioClientStreams) {
                                 val iter = audioClientStreams.iterator()
@@ -361,7 +469,8 @@ class PhoneStreamService : Service() {
                 override fun onDisplayRemoved(displayId: Int) {}
                 override fun onDisplayChanged(displayId: Int) {
                     if (displayId == Display.DEFAULT_DISPLAY) {
-                        onOrientationChanged()
+                        // Metrics are sometimes still the old ones when the callback fires.
+                        Handler(Looper.getMainLooper()).postDelayed({ onOrientationChanged() }, 200)
                     }
                 }
             }
@@ -373,28 +482,47 @@ class PhoneStreamService : Service() {
     }
 
     private fun onOrientationChanged() {
+        if (!isRunning) return
         try {
             val windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             val metrics = DisplayMetrics()
             windowManager.defaultDisplay.getRealMetrics(metrics)
 
-            val realW = metrics.widthPixels
-            val realH = metrics.heightPixels
-            val isLandscape = realW > realH
-
-            val targetW = if (isLandscape) 1280 else 720
-            val scale = targetW.toFloat() / realW.toFloat()
-            val targetH = (realH * scale).toInt()
-            val evenH = (targetH / 2) * 2
-
-            if (screenWidth != realW || screenHeight != realH) {
-                screenWidth = realW
-                screenHeight = realH
-                screenDensity = metrics.densityDpi
-
-                virtualDisplay?.resize(targetW, evenH, metrics.densityDpi)
-                Log.i(TAG, "VirtualDisplay resized for rotation: $targetW x $evenH (isLandscape=$isLandscape)")
+            val size = calculateCaptureSize(metrics)
+            if (size.realW == screenWidth && size.realH == screenHeight &&
+                size.frameW == frameWidth && size.frameH == frameHeight) {
+                return
             }
+
+            val handler = imageHandler
+            val virtualDisplay = virtualDisplay
+            if (handler == null || virtualDisplay == null) return
+
+            // An ImageReader has a fixed buffer size: resizing only the VirtualDisplay
+            // leaves it serving buffers with the old aspect ratio (or none at all).
+            // Recreate it and hand its surface to the display before closing the old one.
+            val newReader = ImageReader.newInstance(
+                size.frameW, size.frameH, PixelFormat.RGBA_8888, 2
+            )
+            attachImageReader(newReader, handler)
+
+            virtualDisplay.resize(size.frameW, size.frameH, size.density)
+            virtualDisplay.setSurface(newReader.surface)
+
+            imageReader?.close()
+            imageReader = newReader
+
+            screenWidth = size.realW
+            screenHeight = size.realH
+            screenDensity = size.density
+            frameWidth = size.frameW
+            frameHeight = size.frameH
+            isLandscape = size.landscape
+            latestJpegBytes = null
+
+            Log.i(TAG, "Capture resized for rotation: ${size.frameW}x${size.frameH} " +
+                    "(landscape=${size.landscape}, screen=${size.realW}x${size.realH})")
+            registerWithPcBridge()
         } catch (e: Exception) {
             Log.w(TAG, "Error handling rotation: ${e.message}")
         }
@@ -543,6 +671,19 @@ class PhoneStreamService : Service() {
 
                     audioClientStreams.add(out)
                 }
+                // Raw PCM is easier for the viewer to play than an endless WAV:
+                // WebKit buffers WAV until EOF, so HTML5 <audio> never starts.
+                path == "/stream/audio.pcm" -> {
+                    val header = "HTTP/1.1 200 OK\r\n" +
+                            "Access-Control-Allow-Origin: *\r\n" +
+                            "Content-Type: application/octet-stream\r\n" +
+                            "Cache-Control: no-cache\r\n" +
+                            "Connection: close\r\n\r\n"
+                    out.write(header.toByteArray())
+                    out.flush()
+
+                    audioClientStreams.add(out)
+                }
                 path == "/stream/screen.mjpeg" -> {
                     val header = "HTTP/1.1 200 OK\r\n" +
                             "Access-Control-Allow-Origin: *\r\n" +
@@ -578,6 +719,10 @@ class PhoneStreamService : Service() {
                         "width" to screenWidth,
                         "height" to screenHeight,
                         "density" to screenDensity,
+                        "frameWidth" to frameWidth,
+                        "frameHeight" to frameHeight,
+                        "orientation" to if (isLandscape) "landscape" else "portrait",
+                        "streaming" to isRunning,
                         "accessibilityActive" to PulsarAccessibilityService.isConnected()
                     )
                     val json = gson.toJson(info)
@@ -720,15 +865,20 @@ class PhoneStreamService : Service() {
             val token = cfg.token
             val tokenParam = if (token.isNotBlank()) "?token=$token" else ""
 
+            val baseUrl = "http://$localIp:$STREAM_PORT"
             val payload = mapOf(
                 "deviceId" to deviceId,
                 "deviceName" to deviceName,
                 "phoneIp" to localIp,
-                "streamUrl" to "http://$localIp:$STREAM_PORT/stream/screen.mjpeg$tokenParam",
-                "controlUrl" to "http://$localIp:$STREAM_PORT/control$tokenParam",
-                "infoUrl" to "http://$localIp:$STREAM_PORT/stream/info$tokenParam",
+                "streamUrl" to "$baseUrl/stream/screen.mjpeg$tokenParam",
+                "controlUrl" to "$baseUrl/control$tokenParam",
+                "infoUrl" to "$baseUrl/stream/info$tokenParam",
+                "audioUrl" to "$baseUrl/stream/audio.pcm$tokenParam",
                 "width" to screenWidth,
-                "height" to screenHeight
+                "height" to screenHeight,
+                "frameWidth" to frameWidth,
+                "frameHeight" to frameHeight,
+                "orientation" to if (isLandscape) "landscape" else "portrait"
             )
             val jsonStr = gson.toJson(payload)
 
@@ -750,24 +900,37 @@ class PhoneStreamService : Service() {
         val cfg = PulsarPhoneApp.instance.getConfig()
         if (cfg.pcIp.isBlank()) return
 
-        serviceScope.launch {
+        val deviceId = getUniqueDeviceId(this@PhoneStreamService)
+        val jsonStr = gson.toJson(mapOf("deviceId" to deviceId))
+        val body = jsonStr.toRequestBody("application/json".toMediaType())
+
+        // Use bridgeScope: serviceScope is cancelled at the end of stopStreaming(),
+        // which used to kill this request before the PC could close the viewer.
+        bridgeScope.launch {
             try {
-                val deviceId = getUniqueDeviceId(this@PhoneStreamService)
-                val payload = mapOf("deviceId" to deviceId)
-                val jsonStr = gson.toJson(payload)
-                val url = "${PulsarApiClient.getBaseUrl()}/api/stream/phone-to-pc/unregister"
-                val req = Request.Builder()
-                    .url(url)
+                val baseUrl = PulsarApiClient.getBaseUrl()
+                val unregister = Request.Builder()
+                    .url("$baseUrl/api/stream/phone-to-pc/unregister")
+                    .post(body)
+                    .build()
+                PulsarApiClient.client.newCall(unregister).execute().close()
+
+                // Also hit /stop: it closes the viewer process even if the bridge
+                // lost track of the registration (e.g. daemon restart).
+                val stop = Request.Builder()
+                    .url("$baseUrl/api/stream/phone-to-pc/stop")
                     .post(jsonStr.toRequestBody("application/json".toMediaType()))
                     .build()
-                PulsarApiClient.client.newCall(req).execute().close()
+                PulsarApiClient.client.newCall(stop).execute().close()
             } catch (e: Exception) {
-                // Ignore during shutdown
+                Log.w(TAG, "Could not notify PC bridge that the stream stopped: ${e.message}")
             }
         }
     }
 
     private fun stopStreaming() {
+        if (stopping) return
+        stopping = true
         isRunning = false
         unregisterWithPcBridge()
 
@@ -805,6 +968,8 @@ class PhoneStreamService : Service() {
             audioRecord?.release()
             audioRecord = null
         } catch (e: Exception) {}
+
+        restorePhoneAudioAfterCast()
 
         synchronized(audioClientStreams) {
             for (out in audioClientStreams) {
