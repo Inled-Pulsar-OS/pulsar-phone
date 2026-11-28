@@ -52,7 +52,8 @@ data class NotificationPayload(
     @SerializedName("appName") val appName: String,
     @SerializedName("title") val title: String,
     @SerializedName("text") val text: String,
-    @SerializedName("packageName") val packageName: String
+    @SerializedName("packageName") val packageName: String,
+    @SerializedName("iconBase64") val iconBase64: String? = null
 )
 
 data class PcMonitor(

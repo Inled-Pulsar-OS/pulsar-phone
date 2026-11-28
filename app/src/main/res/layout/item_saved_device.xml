@@ -4,7 +4,7 @@
     android:id="@+id/cardDeviceItem"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_marginBottom="8dp"
+    android:layout_marginBottom="10dp"
     app:cardBackgroundColor="?attr/colorSurfaceContainerLow"
     app:cardCornerRadius="16dp"
     app:cardElevation="0dp"
@@ -20,10 +20,10 @@
 
         <ImageView
             android:id="@+id/ivDeviceIcon"
-            android:layout_width="36dp"
-            android:layout_height="36dp"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
             android:layout_marginEnd="12dp"
-            android:src="@drawable/ic_nav_devices"
+            android:src="@drawable/ic_computer"
             app:tint="?attr/colorPrimary" />
 
         <LinearLayout
@@ -32,13 +32,51 @@
             android:layout_weight="1"
             android:orientation="vertical">
 
-            <TextView
-                android:id="@+id/tvDeviceAlias"
+            <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Pulsar PC"
-                android:textAppearance="?attr/textAppearanceTitleMedium"
-                android:textColor="?attr/colorOnSurface" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvDeviceAlias"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Pulsar PC"
+                    android:textAppearance="?attr/textAppearanceTitleMedium"
+                    android:textColor="?attr/colorOnSurface" />
+
+                <!-- Active device badge per user requirement -->
+                <LinearLayout
+                    android:id="@+id/badgeActiveDevice"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:background="@drawable/bg_pill_badge"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="3dp"
+                    android:visibility="gone">
+
+                    <View
+                        android:layout_width="7dp"
+                        android:layout_height="7dp"
+                        android:layout_marginEnd="6dp"
+                        android:background="@drawable/bg_circle_dot" />
+
+                    <TextView
+                        android:id="@+id/tvActiveBadgeText"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/active_device_badge"
+                        android:textAppearance="?attr/textAppearanceLabelSmall"
+                        android:textStyle="bold"
+                        android:textColor="?attr/colorOnSecondaryContainer" />
+
+                </LinearLayout>
+
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/tvDeviceIp"
@@ -51,12 +89,22 @@
 
         </LinearLayout>
 
+        <!-- Reload device button per user requirement -->
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnReloadDevice"
+            style="@style/Widget.Material3.Button.IconButton"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_marginEnd="4dp"
+            app:icon="@drawable/ic_refresh"
+            app:iconTint="?attr/colorPrimary" />
+
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnConnectThisDevice"
             style="@style/Widget.Material3.Button.TonalButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginEnd="6dp"
+            android:layout_marginEnd="4dp"
             android:text="@string/btn_connect_device" />
 
         <com.google.android.material.button.MaterialButton
@@ -64,7 +112,7 @@
             style="@style/Widget.Material3.Button.IconButton"
             android:layout_width="40dp"
             android:layout_height="40dp"
-            app:icon="@android:drawable/ic_menu_delete"
+            app:icon="@drawable/ic_delete"
             app:iconTint="?attr/colorError" />
 
     </LinearLayout>

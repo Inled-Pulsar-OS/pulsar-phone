@@ -27,13 +27,38 @@ object PulsarApiClient {
     private val gson = Gson()
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private val client = OkHttpClient.Builder()
+    fun getDeviceId(): String {
+        return es.inled.pulsarphone.service.PhoneStreamService.getUniqueDeviceId(PulsarPhoneApp.instance)
+    }
+
+    fun getDeviceName(): String {
+        val manufacturer = android.os.Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+        val model = android.os.Build.MODEL
+        return if (model.startsWith(manufacturer, ignoreCase = true)) model else "$manufacturer $model"
+    }
+
+    val client = OkHttpClient.Builder()
+        .addInterceptor { chain ->
+            val orig = chain.request()
+            val token = getToken()
+            val reqBuilder = orig.newBuilder()
+            if (token.isNotBlank() && orig.header("X-Pulsar-Token") == null) {
+                reqBuilder.header("X-Pulsar-Token", token)
+            }
+            if (orig.header("X-Pulsar-Device-Id") == null) {
+                reqBuilder.header("X-Pulsar-Device-Id", getDeviceId())
+            }
+            if (orig.header("X-Pulsar-Device-Name") == null) {
+                reqBuilder.header("X-Pulsar-Device-Name", getDeviceName())
+            }
+            chain.proceed(reqBuilder.build())
+        }
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    private fun getBaseUrl(): String {
+    fun getBaseUrl(): String {
         val cfg = PulsarPhoneApp.instance.getConfig()
         return "http://${cfg.pcIp}:${cfg.pcPort}"
     }
@@ -181,7 +206,14 @@ object PulsarApiClient {
 
     suspend fun startPhoneCastToPc(fullscreen: Boolean): Result<Boolean> = withContext(Dispatchers.IO) {
         try {
-            val json = gson.toJson(mapOf("fullscreen" to fullscreen))
+            val deviceId = es.inled.pulsarphone.service.PhoneStreamService.getUniqueDeviceId(PulsarPhoneApp.instance)
+            val deviceName = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}"
+            val payload = mapOf(
+                "fullscreen" to fullscreen,
+                "deviceId" to deviceId,
+                "deviceName" to deviceName
+            )
+            val json = gson.toJson(payload)
             val req = Request.Builder()
                 .url("${getBaseUrl()}/api/stream/phone-to-pc/start")
                 .header("X-Pulsar-Token", getToken())
@@ -197,8 +229,41 @@ object PulsarApiClient {
 
     suspend fun stopPhoneCastToPc(): Result<Boolean> = withContext(Dispatchers.IO) {
         try {
+            val deviceId = es.inled.pulsarphone.service.PhoneStreamService.getUniqueDeviceId(PulsarPhoneApp.instance)
+            val json = gson.toJson(mapOf("deviceId" to deviceId))
             val req = Request.Builder()
                 .url("${getBaseUrl()}/api/stream/phone-to-pc/stop")
+                .header("X-Pulsar-Token", getToken())
+                .post(json.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                Result.success(resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setSleepInhibit(enabled: Boolean): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val json = gson.toJson(mapOf("enabled" to enabled))
+            val req = Request.Builder()
+                .url("${getBaseUrl()}/api/system/inhibit-sleep")
+                .header("X-Pulsar-Token", getToken())
+                .post(json.toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                Result.success(resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun lockPcScreen(): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("${getBaseUrl()}/api/system/lock-screen")
                 .header("X-Pulsar-Token", getToken())
                 .post("{}".toRequestBody(jsonMediaType))
                 .build()
@@ -210,10 +275,94 @@ object PulsarApiClient {
         }
     }
 
-    suspend fun isPhoneToPcStreaming(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun sendMouseMove(dx: Float, dy: Float): Result<Boolean> = withContext(Dispatchers.IO) {
         try {
+            val payload = mapOf("action" to "move", "dx" to dx, "dy" to dy)
             val req = Request.Builder()
-                .url("${getBaseUrl()}/api/stream/phone-to-pc/status")
+                .url("${getBaseUrl()}/api/remote-input/mouse")
+                .header("X-Pulsar-Token", getToken())
+                .post(gson.toJson(payload).toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                Result.success(resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendMouseClick(button: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val payload = mapOf("action" to "click", "button" to button)
+            val req = Request.Builder()
+                .url("${getBaseUrl()}/api/remote-input/mouse")
+                .header("X-Pulsar-Token", getToken())
+                .post(gson.toJson(payload).toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                Result.success(resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendMouseScroll(dy: Float): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val payload = mapOf("action" to "scroll", "dy" to dy)
+            val req = Request.Builder()
+                .url("${getBaseUrl()}/api/remote-input/mouse")
+                .header("X-Pulsar-Token", getToken())
+                .post(gson.toJson(payload).toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                Result.success(resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendKeyboardText(text: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val payload = mapOf("action" to "type", "text" to text)
+            val req = Request.Builder()
+                .url("${getBaseUrl()}/api/remote-input/keyboard")
+                .header("X-Pulsar-Token", getToken())
+                .post(gson.toJson(payload).toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                Result.success(resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun sendKeyboardKey(key: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        try {
+            val payload = mapOf("action" to "key", "key" to key)
+            val req = Request.Builder()
+                .url("${getBaseUrl()}/api/remote-input/keyboard")
+                .header("X-Pulsar-Token", getToken())
+                .post(gson.toJson(payload).toRequestBody(jsonMediaType))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                Result.success(resp.isSuccessful)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun isPhoneToPcStreaming(): Boolean = withContext(Dispatchers.IO) {
+        if (es.inled.pulsarphone.service.PhoneStreamService.isStreaming()) {
+            return@withContext true
+        }
+        try {
+            val deviceId = es.inled.pulsarphone.service.PhoneStreamService.getUniqueDeviceId(PulsarPhoneApp.instance)
+            val req = Request.Builder()
+                .url("${getBaseUrl()}/api/stream/phone-to-pc/status?deviceId=$deviceId")
                 .header("X-Pulsar-Token", getToken())
                 .get()
                 .build()

@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
@@ -75,6 +76,13 @@
             android:exported="true"
             android:windowSoftInputMode="adjustResize" />
 
+        <!-- Remote Touchpad & Keyboard Activity -->
+        <activity
+            android:name=".ui.TouchpadActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Share Sheet Activity (FlyDrop integration) -->
         <activity
             android:name=".ui.ShareActivity"
@@ -132,6 +140,25 @@
                 <action android:name="es.inled.pulsarphone.ACTION_DECLINE_TRANSFER" />
             </intent-filter>
         </receiver>
+
+        <!-- Native Phone Screen Stream Service -->
+        <service
+            android:name=".service.PhoneStreamService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <!-- Pulsar Accessibility Service for Remote Touch and Control -->
+        <service
+            android:name=".service.PulsarAccessibilityService"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/pulsar_accessibility_service_config" />
+        </service>
 
         <!-- Notification Listener Service -->
         <service

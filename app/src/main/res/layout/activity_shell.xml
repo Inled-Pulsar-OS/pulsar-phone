@@ -14,7 +14,7 @@
             android:id="@+id/toolbarShell"
             android:layout_width="match_parent"
             android:layout_height="?attr/actionBarSize"
-            app:navigationIcon="@android:drawable/ic_menu_revert"
+            app:navigationIcon="@drawable/ic_arrow_back"
             app:navigationIconTint="#E6EDF3"
             app:title="@string/terminal_title"
             app:titleTextColor="#E6EDF3"

@@ -66,7 +66,7 @@
                 android:layout_height="36dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/close_app"
-                android:src="@android:drawable/ic_menu_revert"
+                android:src="@drawable/ic_arrow_back"
                 app:tint="@android:color/white" />
 
             <TextView
@@ -85,7 +85,7 @@
                 android:layout_marginStart="8dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/select_monitor_title"
-                android:src="@android:drawable/ic_menu_slideshow"
+                android:src="@drawable/ic_computer"
                 android:visibility="gone"
                 app:tint="@android:color/white" />
 
