@@ -70,6 +70,21 @@ systemctl --user status pulsar-bridge.service
 - Scan the pairing QR code from the Pulsar VPN desktop app (pulsar-vpn), or select the discovered PC on the local network.
 - Once paired, you can view the live desktop stream with synchronized sound, launch PC apps, browse PC storage, and share notifications.
 
+## CI / F-Droid publishing
+
+A push to `main` runs `.github/workflows/deploy-fdroid.yml`:
+
+1. Builds the release APK and re-signs it with the stable Inled key.
+2. Pushes `repo/pulsar-phone.apk` to `InledGroup/fdroid-repo` using the `FDROID_DEPLOY_TOKEN` secret (a PAT with write access to that repository).
+3. That push triggers the `fdroid-repo` workflow, which regenerates the signed F-Droid index and deploys the website. The new version then appears in F-Droid / Droid-ify.
+
+Required secrets:
+
+- `FDROID_KEYSTORE_BASE64`, `FDROID_KEYSTORE_PASS`, `FDROID_KEY_PASS` — same signing key as the F-Droid repository index.
+- `FDROID_DEPLOY_TOKEN` — organization-level PAT with write access to `InledGroup/fdroid-repo`, shared with `sayri-android`.
+
+> Note: builds published before `1.0.4` were signed with an Android *debug* key. Devices with those builds installed must uninstall once before installing the new, stably signed version.
+
 ## Architecture
 
 - UI and Navigation: Material Components 3, ViewBinding, Kotlin Coroutines, and Android Jetpack.
